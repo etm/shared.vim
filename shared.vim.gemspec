@@ -11,7 +11,7 @@ Gem::Specification.new do |s|
   s.require_path     = 'lib'
   s.extra_rdoc_files = ['README.md']
   s.bindir           = 'tools'
-  s.executables      = ['shared-vim-server', 'shared-vim-install']
+  s.executables      = ['shared-vim-server', 'shared-vim-install', 'shared-vim-mcp']
 
   s.required_ruby_version = '>=3.0.0'
 

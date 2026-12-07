@@ -32,6 +32,9 @@ or start.
   ```
 * Per-user undo: `u` and `CTRL-R` (with counts) take back only your own
   changes, even after others edited around them.
+* `:SharedChanges [name]` lists the unsaved text of the others (or of `name`)
+  in the location list.
+* Claude Code can take part as one more participant, see [Claude](#claude).
 
 ## Why this one
 
@@ -50,6 +53,12 @@ example several ssh logins to one server.
 * **Per-user undo.** `u` takes back only your own changes, and never revives
   text that somebody else has deleted in the meantime.
 * **Plain Vim.** Most current projects are Neovim only.
+
+If you have no friends, and/or are sick of editing files in two windows all by
+yourself, agents like Claude can edit with you. This allows to check what they
+do, without reloading the file all the time. You can jump between the changes,
+and decide if you want to adapt or save as you go. When you then get
+real friends, they can join as well.
 
 ## Requirements
 
@@ -124,11 +133,36 @@ sudo systemctl enable --now shared-vim
 with the newest installed version. Permission checks work as far as that
 user can see the files (not inside private home directories, see Limits).
 
+### Claude
+
+`shared-vim-mcp` is an MCP server through which Claude Code edits with you,
+live, as `claude1`: its changes appear in your buffer in its color, unsaved,
+with no reload. It sees everybody's cursor and visual selection (the current
+one, else the last one), so you can say "improve the current function" or
+"comment the selected lines". Register it once:
+
+```sh
+claude mcp add --scope user shared-vim -- shared-vim-mcp
+```
+
+Its tools: `shared_files` (files open in shared Vims), `shared_read` (text
+with line numbers, cursors, selections), `shared_edit` (replace a unique
+piece of the current text), `shared_undo` (only Claude's own changes),
+`shared_leave`. It only joins files that are open in some Vim, and never
+saves; you do. When the last Vim closes a file, it leaves too, unless the
+shared text differs from the file on disk (somebody quit without writing):
+then it stays, so the text survives, and a Vim that opens the file gets it
+back. Claude's own Read/Edit tools still work on the file on disk,
+so tell it to use the shared tools for files you have open (the tool
+descriptions say so too). `SHARED_VIM_SOCKET` sets the socket.
+
 Commands:
 
 | command | |
 |---|---|
 | `:SharedJump [name]` | jump to the cursor of `name`, or to the next one after yours |
+| `:SharedChanges [name]` | unsaved text of the others (or of `name`) in the location list; only insertions, deleted text has no author |
+| `:SharedNext`, `:SharedPrev` | jump to the next/previous unsaved text of the others, in the current text, wrapping; `CTRL-O` jumps back |
 | `:SharedReset` | everybody back to the file on disk: unsaved changes of all users are dropped, colors cleared |
 | `:SharedRestart` | stop the server for everybody and start it again, e.g. after installing a new version (from a gem: the newest installed one). All Vims rejoin; text survives, colors and undo history do not. Each Vim keeps its loaded plugin version until it is restarted. |
 
@@ -138,6 +172,7 @@ Commands:
 |---|---|
 | `tools/shared-vim-server` | the server (`IO.select` loop, one JSON object per line) |
 | `tools/shared-vim-install` | installs the stub plugin that loads the gem |
+| `tools/shared-vim-mcp` | MCP server (stdio) for Claude Code as a participant |
 | `contrib/shared-vim.service` | example systemd unit for a permanent server |
 | `lib/shared_vim_core.rb` | line model, ops, transform, client state, undo stacks |
 | `lib/shared_vim.rb` | Vim side in Ruby: listener, buffer patching, colors, status |
@@ -167,14 +202,16 @@ Operational transformation on character positions, with a dumb server:
   so undo never revives text inside a deleted section. An undo step that
   came to nothing (someone removed that text) is skipped with a message, and
   the same keypress goes on to your previous change.
-* **Cursors:** sent as char positions, at most every 50 ms, and only while no
+* **Cursors:** sent as char positions, together with the visual selection
+  (whole lines unless characterwise), at most every 50 ms, and only while no
   own op is pending, so they refer to the server's text at that revision (else
   `cnack`, and the Vim resends). Server and Vims move them with every op in the
   server's order: in any other order an insert at a cursor can end on either
   side of it. For display, a Vim moves them on through its pending ops.
 
-Messages (`t` field): `join`/`joined`, `op`/`ack`/`nack`, `cursor`/`cnack`,
-`saved`, `reset`, `leave`, `peers`, `shutdown`.
+Messages (`t` field): `join`/`joined`/`denied`, `op`/`ack`/`nack`,
+`cursor`/`cnack`, `saved`, `reset`, `leave`, `peers`, `list` (the documents
+the caller may join, for `shared_files`), `shutdown`.
 
 Vim integration details:
 

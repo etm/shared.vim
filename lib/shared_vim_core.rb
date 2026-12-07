@@ -302,8 +302,9 @@ module SharedVimCore
   # sequence starting at the current text, so every op that is not recorded
   # (remote ops, normalizations) is transformed through them.
   class Doc
-    attr_reader :text, :rev, :pending, :slot, :undo, :redo, :cursors
-    attr_accessor :mine  # own cursor position, nil until known
+    attr_reader :text, :rev, :pending, :slot, :undo, :redo, :cursors, :sels
+    # Own cursor position (nil until known) and selection [from, to, active].
+    attr_accessor :mine, :mine_sel
 
     def initialize(text, rev, slot)
       @text = text
@@ -316,23 +317,47 @@ module SharedVimCore
       # Cursors of others, slot => char position in the server's text. They
       # move with the ops in the server's order, exactly as on the server:
       # other orders can end differently (an insert at a collapsed delete).
+      # Selections likewise, slot => [from, to, active]: active while in
+      # Visual mode, else the last selection.
       @cursors = {}
+      @sels = {}
     end
 
     # Own op. Returns [inverse, region].
     def local(op)
       res = @text.apply(op, @slot)
       @pending << op
-      @mine = OT.xform_index(op, @mine) if @mine
+      move_mine(op)
       res
     end
 
-    def cursor(slot, pos) = @cursors[slot] = pos
+    def cursor(slot, pos, sel = nil)
+      @cursors[slot] = pos
+      sel ? @sels[slot] = sel : @sels.delete(slot)
+    end
 
-    # Cursors of others in our text, i.e. after our pending ops.
-    def shown_cursors = @cursors.transform_values { |p| @pending.reduce(p) { |q, op| OT.xform_index(op, q) } }
+    # Forget cursors and selections of slots that left.
+    def keep_cursors(slots)
+      @cursors.select! { |slot, _| slots.include?(slot) }
+      @sels.select! { |slot, _| slots.include?(slot) }
+    end
 
-    def move_cursors(op) = @cursors.transform_values! { |p| OT.xform_index(op, p) }
+    # Cursors and selections of others in our text, i.e. after our pending ops.
+    def shown(pos) = @pending.reduce(pos) { |q, op| OT.xform_index(op, q) }
+    def shown_cursors = @cursors.transform_values { |p| shown(p) }
+    def shown_sels = @sels.transform_values { |a, b, active| [shown(a), shown(b), active] }
+
+    def move_cursors(op)
+      @cursors.transform_values! { |p| OT.xform_index(op, p) }
+      @sels.transform_values! { |sel| Doc.move_sel(op, sel) }
+    end
+
+    def move_mine(op)
+      @mine = OT.xform_index(op, @mine) if @mine
+      @mine_sel = Doc.move_sel(op, @mine_sel) if @mine_sel
+    end
+
+    def self.move_sel(op, sel) = [OT.xform_index(op, sel[0]), OT.xform_index(op, sel[1]), sel[2]]
 
     # Own op; recorded for undo under key (an undo group), else not undoable.
     # Returns the region, nil for a no-op.
@@ -396,7 +421,7 @@ module SharedVimCore
       @pending.map! { |p| p1, op = OT.transform(p, op); p1 }
       @rev += 1
       _, region = @text.apply(op, slot)
-      @mine = OT.xform_index(op, @mine) if @mine
+      move_mine(op)
       move_stacks(op)
       [op, region]
     end

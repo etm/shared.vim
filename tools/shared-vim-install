@@ -36,6 +36,17 @@ MAPPING = <<~TXT
   (after any "set nocompatible", else <Leader> is taken literally):
 
     nnoremap <Leader>j :SharedJump<CR>
+
+  to jump to the next/previous unsaved text of the others with \\n and \\p,
+  and to list all of it with \\a:
+
+    nnoremap <Leader>n :SharedNext<CR>
+    nnoremap <Leader>p :SharedPrev<CR>
+    nnoremap <Leader>a :SharedChanges<CR>
+
+  Optional, to edit together with Claude Code (it joins as claude1):
+
+    claude mcp add --scope user shared-vim -- shared-vim-mcp
 TXT
 
 root = File.expand_path('..', __dir__)

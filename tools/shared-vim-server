@@ -55,7 +55,8 @@ File.unlink(SOCK) if File.socket?(SOCK)
 SERVER = UNIXServer.new(SOCK)
 File.chmod(0666, SOCK)
 
-Member = Struct.new(:io, :user, :num, :slot, :pos) do  # pos: cursor, nil if unknown
+# pos: cursor, nil if unknown; sel: selection [from, to, active] or nil
+Member = Struct.new(:io, :user, :num, :slot, :pos, :sel) do
   def name = "#{user}#{num}"
 end
 Doc = Struct.new(:text, :rev, :members)
@@ -86,19 +87,25 @@ def leave(io, path)
   end
 end
 
+# Only who may read the file (or create it) gets its text. If the server
+# cannot tell, only the same user as everybody already in it.
+def may_join?(uid, path, d)
+  ok = Access.allowed?(uid, path)
+  ok.nil? ? !d || d.members.all? { |x| UIDS[x.io] == uid } : ok
+end
+
 def handle(io, m)
   path = m['path']
   d = DOCS[path]
   me = d&.members&.find { |x| x.io == io }
   case m['t']
+  when 'list'
+    docs = DOCS.select { |p, x| may_join?(UIDS[io], p, x) }
+    out(io, t: 'list', docs: docs.map { |p, x| { path: p, peers: x.members.map(&:name) } })
   when 'join'
     return if me
-    # Only who may read the file (or create it) gets its text. If the server
-    # cannot tell, only the same user as everybody already in it.
     uid = UIDS[io]
-    ok = Access.allowed?(uid, path)
-    ok = !d || d.members.all? { |x| UIDS[x.io] == uid } if ok.nil?
-    unless ok
+    unless may_join?(uid, path, d)
       log "denied #{path} for uid #{uid}"
       return out(io, t: 'denied', path: path)
     end
@@ -108,7 +115,7 @@ def handle(io, m)
     nums = d.members.select { |x| x.user == m['user'] }.map(&:num)
     me = Member.new(io, m['user'], (1..).find { |n| !nums.include?(n) }, (0..).find { |s| !slots.include?(s) })
     d.members << me
-    cursors = d.members.select { |x| x.pos && x != me }.map { |x| [x.slot, x.pos] }
+    cursors = d.members.select { |x| x.pos && x != me }.map { |x| [x.slot, x.pos, x.sel] }
     out(io, t: 'joined', path: path, name: me.name, slot: me.slot, rev: d.rev,
             lines: d.text.lines, authors: d.text.authors, cursors: cursors, created: created)
     peers(path)
@@ -116,13 +123,18 @@ def handle(io, m)
     return unless me
     return out(io, t: 'cnack', path: path) unless m['rev'] == d.rev
     me.pos = m['pos'].to_i.clamp(0, d.text.length)
-    d.members.each { |x| out(x.io, t: 'cursor', path: path, slot: me.slot, pos: me.pos) unless x == me }
+    sel = m['sel']
+    me.sel = sel.is_a?(Array) ? [sel[0].to_i.clamp(0, d.text.length), sel[1].to_i.clamp(0, d.text.length), sel[2] == true] : nil
+    d.members.each { |x| out(x.io, t: 'cursor', path: path, slot: me.slot, pos: me.pos, sel: me.sel) unless x == me }
   when 'op'
     return unless me
     return out(io, t: 'nack', path: path) unless m['rev'] == d.rev
     d.text.apply(m['op'], me.slot)
     d.rev += 1
-    d.members.each { |x| x.pos = OT.xform_index(m['op'], x.pos) if x.pos }
+    d.members.each do |x|
+      x.pos = OT.xform_index(m['op'], x.pos) if x.pos
+      x.sel = SharedVimCore::Doc.move_sel(m['op'], x.sel) if x.sel
+    end
     d.members.each do |x|
       if x.io == io then out(io, t: 'ack', path: path)
       else out(x.io, t: 'op', path: path, op: m['op'], slot: me.slot)

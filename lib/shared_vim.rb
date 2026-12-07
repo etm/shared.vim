@@ -28,7 +28,9 @@ module SharedVim
 
   # want, reset: cursor / reset message due once no own op is pending;
   # drawn: cursor props shown
-  Buf = Struct.new(:nr, :path, :doc, :name, :peers, :listener, :ignore, :want, :drawn, :reset)
+  # dirty: [first, last] lines changed by the listener but not yet drawn
+  # search: [slot or nil, recent patterns...] while :SharedSearch is active
+  Buf = Struct.new(:nr, :path, :doc, :name, :peers, :listener, :ignore, :want, :drawn, :reset, :dirty, :search)
 
   @bufs = {}   # bufnr => Buf
   @paths = {}  # path => bufnr
@@ -84,8 +86,31 @@ module SharedVim
       rescue StandardError
         resync(s)
       end
-      render(s, first, last - 1 + added)
+      # Vim may call the listener in the middle of a command (e.g. gwap),
+      # when the buffer is already ahead of what it reported; drawing at the
+      # model's positions could then hit lines that are not there yet, and
+      # an error there loses the rest of the command's changes. So only note
+      # the lines and draw once the command is done.
+      a, z = s.dirty
+      z += added if z && first <= z
+      s.dirty = [[a || first, first].min, [z || 0, last - 1 + added].max]
+      cmd("call timer_start(0, {-> SharedVimDraw(#{b})})") unless a
+    end
+
+    def draw(b)
+      s = @bufs[b] or return
+      return unless s.doc
+      flush(s)
+      draw_dirty(s)
+    end
+
+    def draw_dirty(s)
+      return unless s.dirty
+      first, last = s.dirty
+      s.dirty = nil
+      render(s, first, last)
       render_cursors(s)
+      update_search(s)
     end
 
     # :SharedReset, around Vim reloading the file: the difference is shared as
@@ -124,19 +149,19 @@ module SharedVim
       File.file?(f) ? f : nil
     end
 
-    # Others with a known cursor: [[name, slot], ...].
+    # The others in this buffer: [[name, slot], ...].
     def others(b)
       s = @bufs[b] or return []
       return [] unless s.doc
-      (s.peers || []).select { |_, slot| slot != s.doc.slot && s.doc.cursors.key?(slot) }
+      (s.peers || []).reject { |_, slot| slot == s.doc.slot }
     end
 
     # Jump to the cursor of name, or without one to the next cursor after
     # ours in the text (wrapping), so repeating it visits everybody.
     def jump(b, name)
-      list = others(b)
-      return VIM.message('shared.vim: no other cursor here') if list.empty?
       s = @bufs[b]
+      list = others(b).select { |_, slot| s.doc.cursors.key?(slot) }
+      return VIM.message('shared.vim: no other cursor here') if list.empty?
       shown = s.doc.shown_cursors
       if name.empty?
         cur = cursor_offset(s) or return
@@ -151,16 +176,149 @@ module SharedVim
       set_cursor(s, target)
     end
 
-    # Our cursor moved.
+    # Location list of the unsaved text of others (or of name), one entry per
+    # stretch. Deleted text has no author, so only insertions are found.
+    def changes(b, name)
+      s = @bufs[b]
+      return VIM.message('shared.vim: this buffer is not shared') unless s&.doc
+      names = others(b).to_h { |n, slot| [slot, n] }
+      want = name.empty? ? nil : names.key(name)
+      return VIM.message("shared.vim: nobody called #{name} here") if want.nil? && !name.empty?
+      items = blocks(s, want)
+      return VIM.message('shared.vim: no unsaved changes of others') if items.empty?
+      list = items.map do |i|
+        text = "#{names[i[:slot]] || 'gone'}: #{i[:text].strip}"
+        { bufnr: s.nr, lnum: i[:lnum], col: i[:col], end_lnum: i[:end_lnum], end_col: i[:end_col],
+          text: text.length > 80 ? text[0, 77] + '...' : text }
+      end
+      title = name.empty? ? 'unsaved changes of others' : "unsaved changes of #{name}"
+      cmd("call setloclist(0, [], ' ', {'title': #{vs(title)}, 'items': json_decode(#{vs(JSON.generate(list))})})")
+      cmd('lopen')
+    end
+
+    # Jump to the start of the next (or previous) block of unsaved text of
+    # others, wrapping like a search.
+    def step(b, forward)
+      s = @bufs[b]
+      return VIM.message('shared.vim: this buffer is not shared') unless s&.doc
+      starts = blocks(s, nil).map { |i| i[:start] }
+      return VIM.message('shared.vim: no unsaved changes of others') if starts.empty?
+      cur = cursor_offset(s) or return
+      target = forward ? starts.find { |p| p > cur } : starts.reverse.find { |p| p < cur }
+      wrapped = target.nil?
+      target ||= forward ? starts.first : starts.last
+      cmd("normal! m'")  # jumplist: CTRL-O goes back
+      set_cursor(s, target)
+      VIM.message(forward ? 'shared.vim: hit BOTTOM, continuing at TOP' : 'shared.vim: hit TOP, continuing at BOTTOM') if wrapped
+    end
+
+    # :SharedSearch [name]: the starts of the blocks become the search
+    # pattern, so n and N jump between them. Must run outside any function,
+    # since a function restores @/ when it returns.
+    def search(b, name)
+      s = @bufs[b]
+      return VIM.message('shared.vim: this buffer is not shared') unless s&.doc
+      want = nil
+      unless name.empty?
+        want = others(b).to_h[name] or return VIM.message("shared.vim: nobody called #{name} here")
+      end
+      flush(s)
+      @bufs.each_value { |x| x.search = nil }  # @/ is global: one buffer at a time
+      pat = search_pattern(s, want)
+      s.search = [want, pat]
+      cmd("let @/ = #{vs(pat)}")
+      cmd("call histadd('/', @/)")
+      cmd('let v:searchforward = 1')
+      return VIM.message('shared.vim: no unsaved changes of others') if pat == NONE
+      cmd('normal! n')
+    end
+
+    NONE = '\%0l\(no unsaved changes of others\)'  # matches nothing, readable in E486
+
+    def search_pattern(s, want)
+      starts = blocks(s, want).map { |i| "\\%#{i[:lnum]}l\\%#{i[:col]}c" }
+      starts.empty? ? NONE : starts.join('\|')
+    end
+
+    # Keep the pattern of :SharedSearch current after changes, as long as it
+    # is still the last search. Callbacks are functions, so @/ is set by
+    # feedkeys() with <Cmd>, which runs at the top level. Until that ran, @/
+    # still holds an earlier pattern, hence the list of recent ones.
+    def update_search(s)
+      return unless s.search
+      want, *pats = s.search
+      return s.search = nil unless pats.include?(ev('@/'))
+      pat = search_pattern(s, want)
+      return if pat == pats.last
+      return if ev('mode(1)').start_with?('no')  # <Cmd> would end a pending operator
+      s.search = [want, *pats.last(4), pat]
+      cmd(%(call feedkeys("\\<Cmd>let @/ = " .. string(#{vs(pat)}) .. "\\<CR>", 'n')))
+    end
+
+    # Blocks of unsaved text of others (or of slot want), merged across
+    # lines: [{slot:, start:, lnum:, col:, end_lnum:, end_col:, eol:, text:}].
+    def blocks(s, want)
+      t = s.doc.text
+      items = []
+      t.lines[0..-2].each_with_index do |line, l|
+        c = 0
+        t.authors[l].each do |slot, n|
+          if slot && slot != s.doc.slot && (want.nil? || slot == want)
+            col = line[0, c].bytesize + 1
+            ecol = line[0, c + n].bytesize + 1
+            prev = items.last
+            if prev && prev[:slot] == slot && prev[:eol] && prev[:end_lnum] == l && c == 0
+              prev.merge!(end_lnum: l + 1, end_col: ecol, eol: c + n == line.length)
+              prev[:text] += ' ' + line[c, n]
+            else
+              items << { slot: slot, start: t.offset(l) + c, lnum: l + 1, col: col, end_lnum: l + 1,
+                         end_col: ecol, eol: c + n == line.length, text: line[c, n] }
+            end
+          end
+          c += n
+        end
+      end
+      items
+    end
+
+    # Our cursor or selection moved.
     def cursor(b)
       s = @bufs[b] or return
       return unless s.doc
       flush(s)
       pos = cursor_offset(s) or return
-      return if pos == s.doc.mine
+      sel = selection(s)
+      return if pos == s.doc.mine && sel == s.doc.mine_sel
       s.doc.mine = pos
+      s.doc.mine_sel = sel
       send_cursor(s)
     end
+
+    # Visual selection [from, to, active] as char positions: the current one
+    # in Visual mode (active), else the last one ('< and '>), nil if none.
+    # Linewise and blockwise selections count as whole lines.
+    def selection(s)
+      return nil unless ev('bufnr()') == s.nr
+      mode = ev('mode()')
+      active = ["v", "V", "\x16"].include?(mode)
+      a, z = active ? [ev("getpos('v')"), ev("getpos('.')")] : [ev("getpos(\"'<\")"), ev("getpos(\"'>\")")]
+      return nil if a[1] == 0 || z[1] == 0
+      a, z = [a, z].sort_by { |p| [p[1], p[2]] }
+      t = s.doc.text
+      l1 = a[1] - 1
+      l2 = z[1] - 1
+      return nil if l2 >= t.lines.size - 1
+      from = t.offset(l1)
+      to = t.offset(l2) + t.lines[l2].length
+      if (active ? mode : ev('visualmode()')) == 'v'
+        from += char_index(t.lines[l1], a[2])
+        to = [t.offset(l2) + char_index(t.lines[l2], z[2]) + 1, to].min
+      end
+      [from, to, active]
+    end
+
+    # Char index of byte column col (1-based) in line.
+    def char_index(line, col) = u(line.b.byteslice(0, col - 1)).scrub.length
 
     def saved(b)
       s = @bufs[b] or return
@@ -202,10 +360,15 @@ module SharedVim
           break
         end
         send_op(s) if idle && !s.doc.pending.empty?
-        quietly(s) { done.each { |_, region, size| patch(s, size, region) } }
+        # One patch for the whole group: the model already holds all of it,
+        # so patching op by op would write its lines into regions of
+        # intermediate states.
+        region = done.map { |_, r, _| r }.reduce { |a, r| Core::Region.merge(a, r) }
+        quietly(s) { patch(s, done[0][2], region) }
         set_cursor(s, OT.first_change(done[0][0]))
       end
       render_cursors(s)
+      update_search(s)
       VIM.message("shared.vim: skipped #{skipped} change#{'s' if skipped > 1} removed by someone else") if skipped > 0
     end
 
@@ -228,7 +391,7 @@ module SharedVim
       when 'cnack' then send_cursor(s) if s.doc.mine
       when 'op' then remote(s, m['op'], m['slot'])
       when 'cursor'
-        s.doc.cursor(m['slot'], m['pos'])
+        s.doc.cursor(m['slot'], m['pos'], m['sel'])
         render_cursors(s)
       when 'saved'
         clear(s)
@@ -238,12 +401,12 @@ module SharedVim
       when 'peers'
         s.peers = m['peers']
         if s.doc
-          slots = s.peers.map { |_, slot| slot }
-          s.doc.cursors.select! { |slot, _| slots.include?(slot) }
+          s.doc.keep_cursors(s.peers.map { |_, slot| slot })
           render_cursors(s)
         end
       end
       status(s)
+      update_search(s) if s.doc
     end
 
     # --- internals ----------------------------------------------------------
@@ -259,7 +422,7 @@ module SharedVim
       s.listener = ev("listener_add('SharedVimListener', #{s.nr}, {'text': v:true})")
       cmd("call setbufvar(#{s.nr}, 'shared_vim_on', 1)")
       render(s, 1, text.lines.size - 1)
-      (m['cursors'] || []).each { |slot, pos| s.doc.cursor(slot, pos) }
+      (m['cursors'] || []).each { |slot, pos, sel| s.doc.cursor(slot, pos, sel) }
       render_cursors(s)
       cursor(s.nr)
     end
@@ -278,7 +441,7 @@ module SharedVim
     # answers cnack if it is further, and the ops we lack arrive before that.
     def send_cursor(s)
       if s.doc.pending.empty?
-        tx(t: 'cursor', path: s.path, rev: s.doc.rev, pos: s.doc.mine)
+        tx(t: 'cursor', path: s.path, rev: s.doc.rev, pos: s.doc.mine, sel: s.doc.mine_sel)
         s.want = false
       else
         s.want = true
@@ -294,6 +457,7 @@ module SharedVim
 
     def remote(s, op, slot)
       flush(s)  # unreported local changes must be in the model first
+      draw_dirty(s)  # while their line numbers still hold
       cur = cursor_offset(s)
       old_size = s.doc.text.lines.size
       op, region = s.doc.remote(op, slot)

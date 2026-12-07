@@ -14,7 +14,6 @@
 # shared.vim (file LICENSE in the main directory). If not, see
 # <http://www.gnu.org/licenses/>.
 
-# Random self-test of the core. Run: rake test
 require_relative '../lib/shared_vim_core'
 include SharedVimCore
 
@@ -84,11 +83,12 @@ end
 end
 
 # Simulation: server rejects ops based on an old revision. Idle clients also
-# send cursor positions; spos are the server's (slot => pos).
+# send cursor positions and selections; spos/ssel are the server's.
 def simulate(rounds, start, undo_by: nil)
   server = Text.new(start.dup)
   srev = 0
   spos = {}
+  ssel = {}
   clients = Array.new(3) { |i| Doc.new(Text.new(start.dup), 0, i) }
   up = Array.new(3) { [] }
   down = Array.new(3) { [] }
@@ -97,7 +97,7 @@ def simulate(rounds, start, undo_by: nil)
   send_cursor = lambda do |i|
     d = clients[i]
     want[i] = !d.pending.empty?
-    up[i] << [:cursor, d.rev, d.mine] unless want[i]
+    up[i] << [:cursor, d.rev, [d.mine, d.mine_sel]] unless want[i]
   end
   step = lambda do |allow_edits, &edit|
     i = rand(3)
@@ -108,6 +108,7 @@ def simulate(rounds, start, undo_by: nil)
       idle = d.pending.empty?
       if rand(3) == 0
         d.mine = rand(0..d.text.length)
+        d.mine_sel = rand(2) == 0 ? nil : [rand(0..d.mine), d.mine, rand(2) == 0]
         send_cursor.(i)
         return
       end
@@ -118,8 +119,9 @@ def simulate(rounds, start, undo_by: nil)
       rev, op, pos = up[i].shift
       if rev == :cursor
         if op == srev
-          spos[i] = pos
-          3.times { |j| down[j] << [:cursor, i, pos] unless j == i }
+          spos[i], sel = pos
+          sel ? ssel[i] = sel : ssel.delete(i)
+          3.times { |j| down[j] << [:cursor, i, *pos] unless j == i }
         else
           down[i] << [:cnack]
         end
@@ -127,6 +129,7 @@ def simulate(rounds, start, undo_by: nil)
         server.apply(op, i)
         srev += 1
         spos.transform_values! { |p| OT.xform_index(op, p) }
+        ssel.transform_values! { |sel| Doc.move_sel(op, sel) }
         3.times { |j| down[j] << (j == i ? [:ack] : [:op, op, i]) }
       else
         down[i] << [:nack]
@@ -141,7 +144,7 @@ def simulate(rounds, start, undo_by: nil)
         send_cursor.(i) if want[i]
       when :nack then send.(i) if d.nack
       when :cnack then send_cursor.(i)
-      when :cursor then d.cursor(m[1], m[2])
+      when :cursor then d.cursor(m[1], m[2], m[3])
       else d.remote(m[1], m[2])
       end
     end
@@ -156,18 +159,19 @@ def simulate(rounds, start, undo_by: nil)
     send.(undo_by) if idle && d.pending.any?
     drain.()
   end
-  [server, clients, spos]
+  [server, clients, spos, ssel]
 end
 
 # 2. convergence of 3 clients, random message delays
 300.times do |round|
-  server, clients, spos = simulate(60, rnd_lines(rand(0..4)) + ['']) do |_, d|
+  server, clients, spos, ssel = simulate(60, rnd_lines(rand(0..4)) + ['']) do |_, d|
     d.own(rnd_edit(d.text), rand(1000))
   end
   clients.each_with_index do |c, i|
     raise "round #{round}: client #{i} #{doc(c.text).inspect} != #{doc(server).inspect}" unless doc(c.text) == doc(server)
     raise "round #{round}: client #{i} authors differ" unless c.text.authors == server.authors
     raise "round #{round}: client #{i} cursors #{c.cursors} != #{spos}" unless c.cursors == spos.reject { |k, _| k == i }
+    raise "round #{round}: client #{i} selections #{c.sels} != #{ssel}" unless c.sels == ssel.reject { |k, _| k == i }
   end
 end
 

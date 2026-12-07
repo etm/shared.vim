@@ -1,0 +1,354 @@
+#!/usr/bin/env ruby
+# This file is part of shared.vim.
+#
+# shared.vim is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version.
+#
+# shared.vim is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+# A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# shared.vim (file LICENSE in the main directory). If not, see
+# <http://www.gnu.org/licenses/>.
+
+# MCP server (stdio) that lets Claude Code take part in shared.vim editing as
+# one more participant ("claude1"): it reads the shared text with everybody's
+# cursor and selection, edits it live and undoes its own edits.
+# Register once:  claude mcp add --scope user shared-vim -- shared-vim-mcp
+# Socket: $SHARED_VIM_SOCKET, else as the plugin: /run/shared-vim/sock if it
+# exists, else /tmp/shared-vim/sock.
+#
+# A reader thread keeps a SharedVimCore::Doc per joined file up to date, the
+# same client state a Vim keeps; tool calls work on it under one lock.
+
+require 'socket'
+require 'json'
+require 'monitor'
+require_relative '../lib/shared_vim_core'
+
+Core = SharedVimCore
+USER = 'claude'
+SOCK = ENV['SHARED_VIM_SOCKET'] ||
+       (File.socket?('/run/shared-vim/sock') ? '/run/shared-vim/sock' : '/tmp/shared-vim/sock')
+WAIT = 3  # seconds to wait for a server reply
+
+class Failure < StandardError; end
+
+# One joined file.
+Shared = Struct.new(:path, :doc, :name, :peers, :want, :denied, :created)
+
+class Client
+  def initialize
+    @lock = Monitor.new
+    @cond = @lock.new_cond
+    @files = {}  # path => Shared
+    @sock = nil
+    @edits = 0
+  end
+
+  # --- tools ----------------------------------------------------------------
+
+  def files
+    docs = sync { list }
+    return 'No file is open in a shared Vim.' if docs.empty?
+    docs.map { |d| "#{d['path']}: #{d['peers'].join(', ')}" }.join("\n")
+  end
+
+  def read(path, from = nil, to = nil)
+    sync do
+      f = file(path)
+      t = f.doc.text
+      last = t.lines.size - 1  # the model ends with a final ""
+      from = (from || 1).clamp(1, [last, 1].max)
+      to = (to || last).clamp(from, [last, 1].max)
+      out = ["#{f.path} (you are #{f.name})", *participants(f), '']
+      out += (from..to).map { |n| format('%6d  %s', n, t.lines[n - 1]) } if last > 0
+      out.join("\n")
+    end
+  end
+
+  def edit(path, old, new)
+    raise Failure, 'old_text must not be empty' if old.to_s.empty?
+    sync do
+      f = file(path)
+      d = f.doc
+      text = d.text.lines.join("\n")
+      i = text.index(old) or raise Failure, 'old_text not found: the text may have changed, read it again'
+      raise Failure, 'old_text occurs more than once: add context to make it unique' if text.index(old, i + 1)
+      # Only the part that differs: cursors in the rest stay put, and only
+      # really new text gets Claude's color.
+      p = 0
+      p += 1 while p < old.length && p < new.length && old[p] == new[p]
+      q = 0
+      q += 1 while q < old.length - p && q < new.length - p && old[-1 - q] == new[-1 - q]
+      ins = new[p, new.length - p - q]
+      op = []
+      [i + p, -(old.length - p - q), ins, text.length - i - old.length + q].each { |c| Core::OT.push(op, c) }
+      return 'No change.' if Core::OT.noop?(op)
+      first = d.text.locate(i + p)[0] + 1
+      d.own(op, :"claude#{@edits += 1}")
+      send_op(f) if d.pending.size == 1
+      d.mine = i + p + ins.length
+      d.mine_sel = nil
+      send_cursor(f)
+      "Changed, starting at line #{first}."
+    end
+  end
+
+  def undo(path)
+    sync do
+      f = file(path)
+      d = f.doc
+      idle = d.pending.empty?
+      done, skipped = d.undo!
+      raise Failure, 'Nothing of yours to undo.' unless done
+      send_op(f) if idle && !d.pending.empty?
+      note = skipped > 0 ? " (skipped #{skipped} change(s) that others removed)" : ''
+      "Undone, at line #{d.text.locate(Core::OT.first_change(done[0][0]))[0] + 1}#{note}."
+    end
+  end
+
+  def leave(path)
+    sync do
+      f = @files.delete(real(path)) or return 'Not joined.'
+      tx(t: 'leave', path: f.path)
+      'Left.'
+    end
+  end
+
+  # --- connection -------------------------------------------------------------
+
+  private
+
+  def sync(&blk) = @lock.synchronize(&blk)
+
+  def wait
+    deadline = Time.now + WAIT
+    until yield
+      left = deadline - Time.now
+      raise Failure, 'no answer from the shared.vim server' if left <= 0
+      @cond.wait(left)
+    end
+  end
+
+  def connect
+    return if @sock
+    @sock = UNIXSocket.new(SOCK)
+    @files.clear
+    Thread.new(@sock) { |io| read_loop(io) }
+  rescue SystemCallError
+    raise Failure, "no shared.vim server on #{SOCK}: no Vim is sharing anything"
+  end
+
+  def read_loop(io)
+    while (line = io.gets)
+      m = JSON.parse(line.force_encoding('UTF-8'))
+      sync do
+        handle(m)
+        @cond.broadcast
+      end
+    end
+  rescue IOError, SystemCallError, JSON::ParserError, Failure
+  ensure
+    sync do
+      if @sock == io
+        @sock = nil
+        @files.clear
+      end
+      @cond.broadcast
+    end
+  end
+
+  def tx(h)
+    @sock.write(JSON.generate(h) + "\n")
+  rescue IOError, SystemCallError
+    raise Failure, 'lost the connection to the shared.vim server'
+  end
+
+  def list
+    connect
+    @list = nil
+    tx(t: 'list')
+    wait { @list || !@sock }
+    @list || []
+  end
+
+  def real(path)
+    File.realpath(path)
+  rescue SystemCallError
+    File.expand_path(path)
+  end
+
+  # The joined file, joining it if needed. Only files open in some Vim: an
+  # edit elsewhere would only live in the server and get lost.
+  def file(path)
+    path = real(path)
+    f = @files[path]
+    return f if f&.doc
+    unless f
+      raise Failure, "#{path} is not open in any shared Vim" unless list.any? { |d| d['path'] == path }
+      lines = File.exist?(path) ? File.read(path).force_encoding('UTF-8').split("\n", -1) : ['']
+      f = @files[path] = Shared.new(path)
+      tx(t: 'join', path: path, user: USER, lines: lines)
+    end
+    wait { (f.doc && f.peers) || f.denied || !@sock }
+    if f.denied || f.created
+      @files.delete(path)
+      tx(t: 'leave', path: path) if f.created  # its Vims left meanwhile
+      raise Failure, f.denied ? "no permission for #{path}" : "#{path} is no longer open in any Vim"
+    end
+    raise Failure, 'lost the connection to the shared.vim server' unless f.doc
+    f
+  end
+
+  def handle(m)
+    if m['t'] == 'list'
+      @list = m['docs']
+      return
+    end
+    f = @files[m['path']] or return
+    d = f.doc
+    case m['t']
+    when 'joined'
+      f.doc = Core::Doc.new(Core::Text.new(m['lines'], m['authors']), m['rev'], m['slot'])
+      f.name = m['name']
+      f.created = m['created']
+      (m['cursors'] || []).each { |slot, pos, sel| f.doc.cursor(slot, pos, sel) }
+    when 'denied' then f.denied = true
+    when 'ack'
+      send_op(f) if d.ack
+      send_cursor(f) if f.want
+    when 'nack' then send_op(f) if d.nack
+    when 'cnack' then send_cursor(f) if d.mine
+    when 'op' then d.remote(m['op'], m['slot'])
+    when 'cursor' then d.cursor(m['slot'], m['pos'], m['sel'])
+    when 'peers'
+      f.peers = m['peers']
+      d&.keep_cursors(f.peers.map(&:last))
+      leave_if_done(f)
+    when 'saved', 'reset' then d&.text&.saved!
+    end
+  end
+
+  # The last Vim closed the file: leave, so the server forgets it and a Vim
+  # opening it later reads the disk. But not if the shared text differs from
+  # the disk (somebody quit without writing): then it lives on here, and a
+  # Vim that opens the file gets it back. Compared with the disk, not by the
+  # colors, since deletions leave none.
+  def leave_if_done(f)
+    return unless f.doc
+    return if f.peers.any? { |name, slot| slot != f.doc.slot && !name.match?(/\A#{USER}\d+\z/) }
+    disk = File.exist?(f.path) ? File.binread(f.path).force_encoding('UTF-8') : ''
+    return unless disk == f.doc.text.lines.join("\n")
+    @files.delete(f.path)
+    tx(t: 'leave', path: f.path)
+  end
+
+  def send_op(f) =tx(t: 'op', path: f.path, rev: f.doc.rev, op: f.doc.pending.first)
+
+  # As in Vim: a position belongs to the server's text, so only without
+  # pending ops; otherwise after the last ack.
+  def send_cursor(f)
+    f.want = !f.doc.pending.empty?
+    tx(t: 'cursor', path: f.path, rev: f.doc.rev, pos: f.doc.mine, sel: nil) unless f.want
+  end
+
+  def participants(f)
+    d = f.doc
+    t = d.text
+    cursors = d.shown_cursors
+    sels = d.shown_sels
+    (f.peers || []).reject { |_, slot| slot == d.slot }.map do |name, slot|
+      s = "  #{name}"
+      if (p = cursors[slot])
+        l, c = t.locate([p, t.length].min)
+        s += ": cursor at line #{l + 1}, column #{c + 1}"
+      end
+      if (a, z, active = sels[slot])
+        l1 = t.locate([a, t.length].min)[0] + 1
+        l2 = t.locate([[z - 1, a].max, t.length].min)[0] + 1
+        s += "; #{active ? 'selecting' : 'last selected'} lines #{l1}-#{l2}"
+      end
+      s
+    end.unshift('Others:')
+  end
+end
+
+# --- MCP over stdio: JSON-RPC 2.0, one message per line -------------------------
+
+PATH = { type: 'string', description: 'Absolute path of the file, as shown by shared_files.' }
+TOOLS = [
+  { name: 'shared_files',
+    description: 'List the files currently open in shared.vim (live co-editing in Vim) and who has ' \
+                 'them open. For these files use the shared_* tools instead of Read/Edit: changes then ' \
+                 'appear live in everybody\'s Vim, and nobody has to reload. Never edit them on disk.',
+    inputSchema: { type: 'object', properties: {} } },
+  { name: 'shared_read',
+    description: 'Read the current shared text of a file open in shared.vim, with line numbers, plus ' \
+                 'the cursor and visual selection of each participant ("the current function" or ' \
+                 '"these lines" refer to them). Unsaved changes of all participants are included.',
+    inputSchema: { type: 'object', required: ['path'],
+                   properties: { path: PATH,
+                                 from_line: { type: 'integer', description: 'First line to show (default 1).' },
+                                 to_line: { type: 'integer', description: 'Last line to show (default: end).' } } } },
+  { name: 'shared_edit',
+    description: 'Replace old_text by new_text in the shared text of a file open in shared.vim; it ' \
+                 'appears live in everybody\'s Vim, in Claude\'s color, unsaved (the users save). ' \
+                 'old_text must occur exactly once in the current text; read again if it is not found, ' \
+                 'others may be typing.',
+    inputSchema: { type: 'object', required: %w[path old_text new_text],
+                   properties: { path: PATH,
+                                 old_text: { type: 'string', description: 'Exact text to replace, unique.' },
+                                 new_text: { type: 'string', description: 'Replacement text.' } } } },
+  { name: 'shared_undo',
+    description: 'Undo Claude\'s own last shared_edit in a file (only Claude\'s changes, not those of others).',
+    inputSchema: { type: 'object', required: ['path'], properties: { path: PATH } } },
+  { name: 'shared_leave',
+    description: 'Stop taking part in editing a file (Claude disappears from its participants).',
+    inputSchema: { type: 'object', required: ['path'], properties: { path: PATH } } }
+].freeze
+
+CLIENT = Client.new
+
+def call(name, a)
+  case name
+  when 'shared_files' then CLIENT.files
+  when 'shared_read' then CLIENT.read(a['path'], a['from_line'], a['to_line'])
+  when 'shared_edit' then CLIENT.edit(a['path'], a['old_text'], a['new_text'].to_s)
+  when 'shared_undo' then CLIENT.undo(a['path'])
+  when 'shared_leave' then CLIENT.leave(a['path'])
+  else raise Failure, "unknown tool #{name}"
+  end
+end
+
+def answer(id, result = nil, error: nil)
+  msg = { jsonrpc: '2.0', id: id }
+  error ? msg[:error] = error : msg[:result] = result
+  $stdout.puts(JSON.generate(msg))
+  $stdout.flush
+end
+
+$stdin.each_line do |line|
+  msg = JSON.parse(line) rescue next
+  id = msg['id']
+  params = msg['params'] || {}
+  case msg['method']
+  when 'initialize'
+    answer(id, { protocolVersion: params['protocolVersion'] || '2025-06-18',
+                 capabilities: { tools: {} },
+                 serverInfo: { name: 'shared-vim', version: '1' } })
+  when 'tools/list' then answer(id, { tools: TOOLS })
+  when 'tools/call'
+    begin
+      text = call(params['name'], params['arguments'] || {})
+      answer(id, { content: [{ type: 'text', text: text }] })
+    rescue Failure, ArgumentError => e
+      answer(id, { content: [{ type: 'text', text: e.message }], isError: true })
+    end
+  when 'ping' then answer(id, {})
+  else answer(id, error: { code: -32601, message: "unknown method #{msg['method']}" }) if id
+  end
+end
