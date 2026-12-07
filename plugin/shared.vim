@@ -281,7 +281,7 @@ let &statusline = '%{%SharedVimStatus()%} ' . &statusline
 command! -nargs=? -complete=customlist,SharedVimNames SharedJump call SharedVimJump(<q-args>)
 command! -nargs=? -complete=customlist,SharedVimNames SharedChanges call SharedVimChanges(<q-args>)
 " Not through a function: that would restore @/ when it returns.
-command! -nargs=? -complete=customlist,SharedVimNames SharedSearch ruby SharedVim.safely { SharedVim.search(VIM.evaluate('bufnr()'), VIM.evaluate('<q-args>')) }
+command! -nargs=? -complete=customlist,SharedVimNames SharedSearch ruby SharedVim.safely { SharedVim.search(VIM.evaluate('bufnr()'), VIM.evaluate('<q-args>').to_s) }
 command! -nargs=0 SharedNext call SharedVimStep(1)
 command! -nargs=0 SharedPrev call SharedVimStep(0)
 command! -nargs=0 SharedRestart call SharedVimRestart()

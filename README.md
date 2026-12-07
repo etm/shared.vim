@@ -163,6 +163,7 @@ Commands:
 | `:SharedJump [name]` | jump to the cursor of `name`, or to the next one after yours |
 | `:SharedChanges [name]` | unsaved text of the others (or of `name`) in the location list; only insertions, deleted text has no author |
 | `:SharedNext`, `:SharedPrev` | jump to the next/previous unsaved text of the others, in the current text, wrapping; `CTRL-O` jumps back |
+| `:SharedSearch [name]` | make the starts of the unsaved text of the others (or of `name`) the search pattern and jump to the first, then `n`/`N` as with any search; kept current while others edit, until you search for something else. The pattern holds line/column positions, so it means nothing in other buffers |
 | `:SharedReset` | everybody back to the file on disk: unsaved changes of all users are dropped, colors cleared |
 | `:SharedRestart` | stop the server for everybody and start it again, e.g. after installing a new version (from a gem: the newest installed one). All Vims rejoin; text survives, colors and undo history do not. Each Vim keeps its loaded plugin version until it is restarted. |
 
