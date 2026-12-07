@@ -185,11 +185,6 @@ function! SharedVimChanges(name) abort
   ruby SharedVim.safely { SharedVim.changes(VIM.evaluate('bufnr()'), VIM.evaluate('a:name')) }
 endfunction
 
-" :SharedNext/:SharedPrev: to the next/previous unsaved text of others.
-function! SharedVimStep(forward) abort
-  ruby SharedVim.safely { SharedVim.step(VIM.evaluate('bufnr()'), VIM.evaluate('a:forward') == 1) }
-endfunction
-
 function! SharedVimNames(lead, line, pos) abort
   let names = []
   ruby SharedVim.safely { VIM.command('let names = ' + SharedVim.vl(SharedVim.others(VIM.evaluate('bufnr()')).map(&:first))) }
@@ -281,9 +276,7 @@ let &statusline = '%{%SharedVimStatus()%} ' . &statusline
 command! -nargs=? -complete=customlist,SharedVimNames SharedJump call SharedVimJump(<q-args>)
 command! -nargs=? -complete=customlist,SharedVimNames SharedChanges call SharedVimChanges(<q-args>)
 " Not through a function: that would restore @/ when it returns.
-command! -nargs=? -complete=customlist,SharedVimNames SharedSearch ruby SharedVim.safely { SharedVim.search(VIM.evaluate('bufnr()'), VIM.evaluate('<q-args>').to_s) }
-command! -nargs=0 SharedNext call SharedVimStep(1)
-command! -nargs=0 SharedPrev call SharedVimStep(0)
+command! -nargs=? -complete=customlist,SharedVimNames SharedSearch ruby SharedVim.safely { SharedVim.search(VIM.evaluate('bufnr()'), VIM.evaluate(%q(<q-args>)).to_s) }
 command! -nargs=0 SharedRestart call SharedVimRestart()
 command! -nargs=0 SharedReset call SharedVimReset()
 

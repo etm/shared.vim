@@ -196,22 +196,6 @@ module SharedVim
       cmd('lopen')
     end
 
-    # Jump to the start of the next (or previous) block of unsaved text of
-    # others, wrapping like a search.
-    def step(b, forward)
-      s = @bufs[b]
-      return VIM.message('shared.vim: this buffer is not shared') unless s&.doc
-      starts = blocks(s, nil).map { |i| i[:start] }
-      return VIM.message('shared.vim: no unsaved changes of others') if starts.empty?
-      cur = cursor_offset(s) or return
-      target = forward ? starts.find { |p| p > cur } : starts.reverse.find { |p| p < cur }
-      wrapped = target.nil?
-      target ||= forward ? starts.first : starts.last
-      cmd("normal! m'")  # jumplist: CTRL-O goes back
-      set_cursor(s, target)
-      VIM.message(forward ? 'shared.vim: hit BOTTOM, continuing at TOP' : 'shared.vim: hit TOP, continuing at BOTTOM') if wrapped
-    end
-
     # :SharedSearch [name]: the starts of the blocks become the search
     # pattern, so n and N jump between them. Must run outside any function,
     # since a function restores @/ when it returns.

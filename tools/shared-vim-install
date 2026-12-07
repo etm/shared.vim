@@ -37,12 +37,9 @@ MAPPING = <<~TXT
 
     nnoremap <Leader>j :SharedJump<CR>
 
-  to jump to the next/previous unsaved text of the others with \\n and \\p,
-  to list all of it with \\a, and to make it the search pattern (then n/N)
-  with \\s:
+  to list the unsaved text of the others with \\a, and to make it the search
+  pattern (then n/N jump through it) with \\s:
 
-    nnoremap <Leader>n :SharedNext<CR>
-    nnoremap <Leader>p :SharedPrev<CR>
     nnoremap <Leader>a :SharedChanges<CR>
     nnoremap <Leader>s :SharedSearch<CR>
 
